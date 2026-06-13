@@ -1,0 +1,40 @@
+name: build-windows-exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'   # GH runner 默认 3.13, 用 3.12 兼容最稳
+          cache: 'pip'
+
+      - name: 安装依赖 (清华源)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
+          python -m pip install pyinstaller
+          python -m pip install -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { Write-Host "requirements 部分失败, 继续" }
+
+      - name: 编译 onefile
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --onefile --windowed --name "feiqi_v24_onefile_v3" --add-data "proxy\addon_script.py;proxy" --collect-all mitmproxy --hidden-import=tkinter --hidden-import=PIL main.py
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller 失败" }
+          Get-Item dist\feiqi_v24_onefile_v3.exe | Format-List Name, Length
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: feiqi-v24-onefile-v3
+          path: dist/feiqi_v24_onefile_v3.exe
+          if-no-files-found: error
