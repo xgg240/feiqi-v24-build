@@ -170,6 +170,13 @@ class DiceToolGUI:
         else:
             self.status_label.configure(text=text)
 
+    def set_status_color(self, color: str):
+        """只改状态栏颜色, 保留文本 (父级调用 pylingual 还原丢了, 补上)"""
+        try:
+            self.status_label.configure(fg=color)
+        except Exception:
+            pass
+
     def log(self, message: str):
         """追加日志"""
         from datetime import datetime

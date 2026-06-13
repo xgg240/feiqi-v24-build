@@ -103,9 +103,28 @@ def write_state_clear_dice():
 
 
 # === 输出到主进程 ===
+# mitmproxy addon 是 mitmdump 加载的, 可以在 main 里被代替.
+# 父级走两种模式之一:
+#  1) 子进程模式 (旧): 父读 subprocess.stdout, emit 走 print
+#  2) 同进程模式 (新): mitmdump() 跑在主进程子线程, emit 必须走 callback (主进程的 GUI 不读 stdout)
+# 策略: emit 优先用全局 _EMIT_CALLBACK, 没有才 print
+
+_EMIT_CALLBACK = None
+
+def set_emit_callback(callback):
+    """主进程调用, 推送 JSON 消息给 GUI"""
+    global _EMIT_CALLBACK
+    _EMIT_CALLBACK = callback
+
 def emit(msg_type: str, **kwargs):
-    """输出JSON行到stdout，主进程读取"""
+    """输出消息: 走 callback (优先) 或 stdout (回退)"""
     data = {"type": msg_type, **kwargs}
+    if _EMIT_CALLBACK is not None:
+        try:
+            _EMIT_CALLBACK(data)
+            return
+        except Exception:
+            pass
     print(json.dumps(data, ensure_ascii=False), flush=True)
 
 

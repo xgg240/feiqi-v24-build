@@ -59,18 +59,38 @@ def is_admin() -> bool:
 
 
 def run_as_admin():
-    """重新启动自己,带 UAC 提权"""
+    """重新启动自己,带 UAC 提权 (PyInstaller 兼容版)
+
+    ShellExecuteW 签名: (hwnd, lpOperation, lpFile, lpParameters, lpDirectory, nShowCmd)
+    - PyInstaller --onefile: sys.executable == .exe, sys.argv[0] == .exe
+      正确用法: ShellExecuteW(None, 'runas', exe_path, None, None, 1)
+    - python 启动: sys.executable == python.exe, sys.argv[0] == script.py
+      正确用法: ShellExecuteW(None, 'runas', python.exe, f'"{script}"', None, 1)
+
+    死循环坑: 旧代码把 sys.executable 当 lpFile + script 当 lpParameters,
+    PyInstaller 下变成 "用自己提权跑自己", 每次启动又非 admin 又调 run_as_admin
+    -> 无限弹 UAC (父亲反馈的核心 bug)
+    """
     import ctypes
-    script = os.path.abspath(sys.argv[0])
-    # 用 ShellExecuteW + 'runas' 触发 UAC
-    ctypes.windll.shell32.ShellExecuteW(
-        None,
-        'runas',
-        sys.executable,
-        f'"{script}"',
-        None,
-        1,  # SW_SHOWNORMAL
+    exe = os.path.abspath(sys.argv[0])
+    if getattr(sys, 'frozen', False):
+        # PyInstaller: 以 .exe 身份直接提权, 无参数
+        lp_file = exe
+        lp_params = None
+    else:
+        # python: 用 python 跑 script
+        lp_file = sys.executable
+        lp_params = f'"{exe}"'
+
+    SW_SHOWNORMAL = 1
+    rc = ctypes.windll.shell32.ShellExecuteW(
+        None, 'runas', lp_file, lp_params, None, SW_SHOWNORMAL
     )
+    # rc > 32 = 成功, rc == 5 = ERROR_ACCESS_DENIED (用户点取消)
+    if rc <= 32:
+        # 用户拒绝 UAC, 不退出, 让 GUI 以非 admin 继续启动
+        # WinDivert 后面会报 "权限不足" 但不会无限弹
+        return
     sys.exit(0)
 
 
@@ -252,13 +272,15 @@ class DiceToolApp:
           if mode == 'Q': 探测模拟器网络进程 (VBoxNetNAT / qemu / mumu / memuvm)
           else: K/R/D/J 模式都用 WeChatAppEx.exe
         """
-        # 先停掉旧的
+        # 切换模式时复用现有 engine (mitmdump 跑在子线程, 重启很麻烦,
+        # 改 state_file 即可, addon 会重读). 如果 engine 不在才新建.
         if self._engine and self._engine.is_running():
-            self.gui.log(f'[{self._ts()}] 释放旧引擎...')
-            self._engine.stop()
-            self._engine = None
-            self.gui.log(f'[{self._ts()}] ✓ 已释放')
-            time.sleep(0.5)  # 等 OS 回收 WinDivert
+            self.gui.log(f'[{self._ts()}] 切换模式, 重写 state_file')
+            self._engine._mode = mode
+            self._engine._target_process = WECHAT_PROCESS  # 后面可能被覆盖
+            self._engine.write_state(target_dice=self._target_dice, mode=mode)
+            self.gui.set_status(f'运行中 — 模式: {mode}', '#4CAF50')
+            return
 
         # 模式分支: Q 模式要探测模拟器，其他模式 (K/R/D/J) 用微信
         target = WECHAT_PROCESS

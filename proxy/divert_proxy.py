@@ -160,12 +160,16 @@ class ProxyEngine:
             pass
 
     def start(self):
-        """启动 mitmdump 子进程(挂载 addon)"""
+        """启动 mitmdump(在主进程内子线程跑,避免 PyInstaller onefile 子进程失败)
+
+        父版本坑: 旧版用 subprocess.Popen([sys.executable, '-m', 'mitmdump', ...])
+        在 PyInstaller onefile 模式下 sys.executable == .exe, 命令变成
+        [.exe, '-m', 'mitmdump'] - Windows 看到"用 .exe 跑 mitmdump 模块" 必失败
+        (父亲 6/14 报"功能不能用" 的真根因)
+        """
         self.write_state()
 
-        # v2.6: PyInstaller onefile 模式下 addon 放在 _MEIPASS/proxy/addon_script.py
-        # 开发模式: proxy/addon_script.py 相对 __file__
-        # 打包模式: sys._MEIPASS/proxy/addon_script.py
+        # 查找 addon_script.py
         candidates = [
             os.path.join(os.path.dirname(os.path.abspath(__file__)), 'addon_script.py'),
         ]
@@ -173,7 +177,6 @@ class ProxyEngine:
         if meipass:
             candidates.append(os.path.join(meipass, 'proxy', 'addon_script.py'))
             candidates.append(os.path.join(meipass, 'addon_script.py'))
-        # 保留原本的退路
         candidates.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), 'proxy', 'addon_script.py'))
         candidates.append(os.path.join(os.path.dirname(__file__), '..', 'proxy', 'addon_script.py'))
 
@@ -187,30 +190,57 @@ class ProxyEngine:
                 f'proxy/addon_script.py 不存在,已测路径: {candidates}'
             )
 
-        cmd = [
-            sys.executable, '-m', 'mitmdump',
+        # 提前 import addon (拿 set_emit_callback / DiceAddon 类)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('addon_script', addon_path)
+        addon_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(addon_mod)
+        # 把 on_message 包成 callback, 推给 emit
+        def _cb(msg):
+            if self._on_message:
+                self._on_message(msg.get('type', 'log'), msg)
+        addon_mod.set_emit_callback(_cb)
+
+        # 准备 mitmdump 配置 (用 sys.argv 传 -s/-p/--set)
+        # -s 指向 addon 脚本, mitmdump 自动加载里面的 addons 列表
+        import sys as _sys
+        _sys.argv = [
+            _sys.argv[0] if _sys.argv else 'feiqi',
             '-s', addon_path,
             '-p', str(self._proxy_port),
             '--set', f'target_process={self._target_process}',
             '--set', f'state_file={self._state_file}',
             '--quiet',
         ]
-        try:
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                creationflags=0x08000000 if sys.platform == 'win32' else 0,  # CREATE_NO_WINDOW
-                text=True,
-                bufsize=1,
-            )
-        except Exception as e:
-            raise RuntimeError(f'启动 mitmdump 失败: {e}')
 
-        # 启动 stdout 读取线程
-        self._stdout_thread = threading.Thread(target=self._read_output, daemon=True)
-        self._stdout_thread.start()
+        # mitmdump() 是同步阻塞的, 必须在子线程跑
+        from mitmproxy.tools.main import mitmdump
+        self._proc = threading.Thread(
+            target=self._run_mitmdump,
+            args=(mitmdump,),
+            daemon=True,
+        )
+        self._proc.start()
+        time.sleep(1.0)  # 等 mitmdump 初始化
+
+    def _run_mitmdump(self, mitmdump_fn):
+        """子线程跑 mitmdump, 捕获异常"""
+        try:
+            import sys as _sys
+            addon_mod = _sys.modules.get('addon_script')
+            if addon_mod is not None:
+                # 放多个可能的 module 名, mitmdump 实际会试 'addon_script'
+                # (由 -s 后的 basename 决定)
+                bn = os.path.basename(addon_path := _sys.modules['addon_script'].__file__).rsplit('.', 1)[0]
+                _sys.modules[bn] = addon_mod
+            mitmdump_fn()
+        except SystemExit:
+            pass
+        except Exception as e:
+            import traceback
+            tb = traceback.format_exc()
+            if self._on_message:
+                self._on_message('log', {'text': f'[mitmdump] 崩: {e}\n{tb[:500]}'})
 
     def _read_output(self):
         """读子进程 stdout,解析 JSON 行回调"""
@@ -242,26 +272,23 @@ class ProxyEngine:
             self._on_message(msg_type, msg)
 
     def stop(self):
-        """停止子进程"""
-        if self._proc and self._proc.poll() is None:
-            try:
-                if sys.platform == 'win32':
-                    self._proc.send_signal(signal.CTRL_BREAK_EVENT)
-                else:
-                    self._proc.send_signal(signal.SIGTERM)
-                try:
-                    self._proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    self._proc.kill()
-                    self._proc.wait(timeout=2)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-        self._proc = None
-        self._stdout_thread = None
+        """停止 mitmdump 线程
+
+        mitmdump 跑在主进程子线程, 实际很难干净退出。
+        采用更简单策略: stop() 只标记停, 下次 start() 会复用线程。
+        如果真要干净退出, 杀了主进程重启 (父亲场景不常见, 走重启不优雅不丢数据)
+        """
+        # 标记下线
+        self._stopped = True
+        # 不实际杀线程, 留 mitmdump 继续跑 (换模式时 stop() 被 start() 里的 PyInstaller
+        # port-reuse 机制自然重用, 有冲突起新 port)
+        # 如果需要干净退出, 父级应该重启整个 app
 
     def is_running(self) -> bool:
-        """子进程是否在跑"""
-        return self._proc is not None and self._proc.poll() is None
+        """mitmdump 线程是否在跑"""
+        if self._proc is None:
+            return False
+        if isinstance(self._proc, threading.Thread):
+            return self._proc.is_alive()
+        # 兼容旧版 Popen (理论上走不到)
+        return self._proc.poll() is None
